@@ -354,26 +354,29 @@ class PriceProviderBase {
      *
      * @param {number} timestamp - timestamp in seconds
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
+     * @param {{assets: string[], period: number}} [options] - the requested assets and the slot length in minutes;
+     * providers that return every currency they have ignore them
      * @returns {Promise<Object.<string, PriceData>[]|null>} Returns PriceData array for current timestamp
      */
-    getTradesData(timestamp, timeout = 3000) {
+    getTradesData(timestamp, timeout = 3000, options = undefined) {
         if (!Number.isFinite(timestamp) || timestamp <= 0)
             throw new Error('Invalid timestamp')
         const priceData = tryGetCachedData(this.name, timestamp, this.__maxAge)
         if (priceData)
             return Promise.resolve(priceData)
-        return this.__getTradeData(timestamp, timeout)
+        return this.__getTradeData(timestamp, timeout, options)
     }
 
     /**
      * @param {number} timestamp - timestamp in seconds
      * @param {number} timeout - request timeout in milliseconds
+     * @param {{assets: string[], period: number}} [options] - the requested assets and the slot length in minutes
      * @returns {Promise<Object.<string, PriceData>[]|null>}
      * @abstract
      * @protected
      */
     //eslint-disable-next-line no-unused-vars
-    __getTradeData(timestamp, timeout) {
+    __getTradeData(timestamp, timeout, options) {
         throw new Error('Not implemented')
     }
 
