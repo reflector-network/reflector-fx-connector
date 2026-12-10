@@ -7,6 +7,7 @@ const ForexRateApiProvider = require('./providers/forexrateapi-provider')
 const NBPPriceProvider = require('./providers/nbp-provider')
 const PriceProviderBase = require('./providers/price-provider-base')
 const RequestError = require('./providers/request-error')
+const TwelveDataProvider = require('./providers/twelvedata-provider')
 
 /**
  * @typedef {import('./models/price-data')} TradeData
@@ -43,6 +44,9 @@ const defaultFetchOptions = {sources: {'nbp': {}, 'ecb': {}}} //two that don't r
  * @property {string} source
  */
 
+//configured sources this connector does not know, already reported
+const warnedUnknownSources = new Set()
+
 /**
  * @param {string[]} sources - configured sources by name
  * @returns {PriceProviderBase[]}
@@ -69,8 +73,15 @@ function getSupportedProviders(sources) {
             case 'forexrateapi':
                 providers.push(new ForexRateApiProvider(sources[source].apiKey, sources[source].secret))
                 break
+            case 'twelvedata':
+                providers.push(new TwelveDataProvider(sources[source].apiKey, sources[source].secret))
+                break
             default:
-                console.warn({msg: 'Unknown source', source})
+                //a configuration that never changes by itself: one warning per process, not one per tick
+                if (!warnedUnknownSources.has(source)) {
+                    warnedUnknownSources.add(source)
+                    console.warn({msg: 'Unknown source', source})
+                }
         }
     }
     return providers
@@ -93,13 +104,14 @@ function sleep(ms) {
  * @param {PriceProviderBase} provider - provider to query
  * @param {number} timestamp - tick timestamp in seconds
  * @param {number} timeout - per-request timeout in milliseconds
+ * @param {{assets: string[], period: number}} [options] - the requested assets and the slot length in minutes
  * @returns {Promise<TradeData[]|[]>}
  */
-async function fetchTradesData(provider, timestamp, timeout) {
+async function fetchTradesData(provider, timestamp, timeout, options) {
     const errors = []
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            const tradesData = await provider.getTradesData(timestamp, timeout)
+            const tradesData = await provider.getTradesData(timestamp, timeout, options)
             if (!tradesData) {
                 console.debug({msg: 'No data from provider', provider: provider.name})
                 return []
@@ -148,7 +160,7 @@ class ForexPriceProvider {
         const providers = getSupportedProviders(sources)
         const normalizedTradesTimestamp = timestamp + (period * 60 * (count - 1))
         for (const provider of providers) {
-            const providerTradesDataPromise = fetchTradesData(provider, normalizedTradesTimestamp, timeout)
+            const providerTradesDataPromise = fetchTradesData(provider, normalizedTradesTimestamp, timeout, {assets, period})
             fetchPromises.push(providerTradesDataPromise)
         }
         const providersResult = await Promise.all(fetchPromises)

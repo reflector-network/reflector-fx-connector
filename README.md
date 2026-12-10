@@ -1,6 +1,20 @@
 # @reflector/reflector-fx-connector
 
-Foreign-exchange rates for the Reflector oracle, quoted against USD. Sources: ECB and NBP (no key; one fixing per business day, cached hourly), exchangerate-api (key; cached every five minutes), apilayer, abstractapi and forexrateapi (key; fetched live).
+Foreign-exchange rates for the Reflector oracle, quoted against USD. Sources: ECB and NBP (no key; one fixing per business day, cached hourly), exchangerate-api (key; cached every five minutes), apilayer, abstractapi and forexrateapi (key; fetched live), and twelvedata (key; one-minute bars).
+
+A source name the connector does not know is skipped with an `Unknown source` warning, logged once per process.
+
+## Twelve Data
+
+`twelvedata` (`sources: {twelvedata: {apiKey}}`) reads one-minute bars of Twelve Data's composite feed. The key travels in the `Authorization` header, never in a URL.
+
+- **One call per tick.** A single `time_series` request asks for every requested asset (a comma-separated `symbol` list); Twelve Data charges one credit per symbol, so a node with 24 assets uses 24 credits a minute. Its free plan (8 a minute) is not enough; Grow (55+) is.
+- **The bar read for a slot** is the last one at or before the minute that ends one minute before the slot does (`end_date`, `outputsize=1`, UTC). Twelve Data publishes a closed minute 15–40 s after it ends, later than the node's fetch at +15 s, so the minute that just closed is not readable yet; the one before it is final, and every node reads the same bar. Its close is the price.
+- **Direction.** EUR, GBP, AUD, NZD and the metals (XAU, XAG, XPT, XPD) are read as `XXX/USD`; every other asset as `USD/XXX`, inverted, because that quote keeps more significant digits.
+- **Metals are per troy ounce.** `XAU/USD` is Twelve Data's "spot price per troy ounce of gold", the unit every other source here uses (NBP's gram price is multiplied by 31.1034768; apilayer quotes per ounce). The gram symbols (`GAU/USD`, `XAGg/USD`) are never read.
+- **No data** for an asset when its series reports an error, its bar is more than an hour older than the minute it stands for, its date cannot be read, or its close is zero. An error for the whole request (key, credits) fails the call.
+- **Every operator must use the same plan.** Twelve Data says forex access depends on the subscription; nodes on different plans could read different bars and split the vote.
+- **Licence.** Grow is for internal use. Publishing the data needs Twelve Data's external display or distribution terms; settle that before enabling it on a cluster.
 
 ## Freshness
 
@@ -24,10 +38,10 @@ Because only the rotated gateway is tried, the outcome of a request depends on r
 
 ## Contract with reflector-node
 
-`getPriceData({assets, baseAsset: 'USD', from, period, count, options})` returns `count` slots of `assets.length` arrays and populates only the last slot: a fixing is one sample per tick, not a candle series. `timestamp` is accepted as a deprecated alias of `from`.
+`getPriceData({assets, baseAsset: 'USD', from, period, count, options})` returns `count` slots of `assets.length` arrays and populates only the last slot: a fixing is one sample per tick, not a candle series. `timestamp` is accepted as a deprecated alias of `from`. Providers receive the requested assets and the slot length (`getTradesData(timestamp, timeout, {assets, period})`, `period` in minutes); those that return every currency they have ignore them.
 
 ## Tests
 
 - `npm test`: offline (`nock` fixtures and a local HTTP server).
-- `npm run test:integration`: live upstreams; `APILAYER_API_KEY` must be set for the apilayer suite.
+- `npm run test:integration`: live upstreams; `APILAYER_API_KEY` must be set for the apilayer suite. The twelvedata suite uses Twelve Data's public demo key (EUR/USD and USD/JPY only) unless `TWELVEDATA_API_KEY` is set.
 

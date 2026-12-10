@@ -141,6 +141,19 @@ describe('index', () => {
     })
 })
 
+describe('unknown sources', () => {
+    test('warns about an unknown source once, however many ticks ask for it', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+        const provider = new ForexPriceProvider()
+        const request = {assets: ['EUR'], baseAsset: 'USD', from: 1794316800, period: 60, count: 1, options: {sources: {'no-such-source': {}}}}
+        await provider.getPriceData(request)
+        await provider.getPriceData(request)
+        const warnings = warn.mock.calls.filter(([entry]) => entry?.msg === 'Unknown source' && entry.source === 'no-such-source')
+        warn.mockRestore()
+        expect(warnings).toHaveLength(1)
+    })
+})
+
 describe('fetchTradesData retry classification', () => {
     const retryable = () => new RequestError('upstream.example', {status: 503})
     const deterministic = () => new RequestError('upstream.example', {status: 404})
