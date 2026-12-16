@@ -89,6 +89,8 @@ function getSupportedProviders(sources) {
 
 const maxAttempts = 3
 const retryDelay = 200
+//the whole getPriceData call returns within this time with the rows that have answered
+const wholeCallLimit = 20000
 
 /**
  * @param {number} ms - delay in milliseconds
@@ -99,15 +101,17 @@ function sleep(ms) {
 }
 
 /**
- * Fetch one provider's data, retrying only failures that can succeed on retry (transport errors, timeouts, 429, 5xx)
- * with a linear back-off. Provider bugs and deterministic upstream answers are not retried.
+ * Fetch one provider's data, retrying only failures that can succeed on retry (refused or reset connections, 429, 5xx)
+ * with a linear back-off. Provider bugs, deterministic upstream answers and requests that got no answer within
+ * their deadline are not retried, and no retry starts at or after `deadlineAt`.
  * @param {PriceProviderBase} provider - provider to query
  * @param {number} timestamp - tick timestamp in seconds
  * @param {number} timeout - per-request timeout in milliseconds
  * @param {{assets: string[], period: number}} [options] - the requested assets and the slot length in minutes
+ * @param {number} [deadlineAt] - epoch milliseconds from which no retry starts
  * @returns {Promise<TradeData[]|[]>}
  */
-async function fetchTradesData(provider, timestamp, timeout, options) {
+async function fetchTradesData(provider, timestamp, timeout, options, deadlineAt = Infinity) {
     const errors = []
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -119,13 +123,65 @@ async function fetchTradesData(provider, timestamp, timeout, options) {
             return tradesData
         } catch (error) {
             errors.push(error.message)
-            if (!(error instanceof RequestError) || !error.retryable || attempt === maxAttempts)
+            if (!(error instanceof RequestError) || !error.retryable || error.timedOut || attempt === maxAttempts)
                 break
-            await sleep(retryDelay * attempt)
+            const delay = retryDelay * attempt
+            if (Date.now() + delay >= deadlineAt)
+                break
+            await sleep(delay)
         }
     }
     console.warn({msg: 'Failed to get data from provider', provider: provider.name, errors})
     return []
+}
+
+/**
+ * Fetch all providers at once and return when all have settled or `limitMs` has passed, whichever comes first.
+ * A provider that has not settled by then gives `[]` and a late answer is ignored.
+ * @param {PriceProviderBase[]} providers - providers to query
+ * @param {number} timestamp - tick timestamp in seconds
+ * @param {number} timeout - per-request timeout in milliseconds
+ * @param {{assets: string[], period: number}} options - the requested assets and the slot length in minutes
+ * @param {number} limitMs - the longest time to wait
+ * @returns {Promise<object[]>} one entry per provider, in the order of `providers`
+ */
+function collectTradesData(providers, timestamp, timeout, options, limitMs) {
+    return new Promise(resolve => {
+        const results = providers.map(() => [])
+        const settled = providers.map(() => false)
+        const deadlineAt = Date.now() + limitMs
+        let pending = providers.length
+        let finished = false
+        let timer = null
+        const finish = () => {
+            finished = true
+            clearTimeout(timer)
+            resolve(results)
+        }
+        if (pending === 0)
+            return finish()
+        timer = setTimeout(() => {
+            if (finished)
+                return
+            providers.forEach((provider, index) => {
+                if (!settled[index])
+                    console.warn({msg: 'Provider did not answer within the limit and was left out', provider: provider.name, limitMs})
+            })
+            finish()
+        }, limitMs)
+        providers.forEach((provider, index) => {
+            fetchTradesData(provider, timestamp, timeout, options, deadlineAt)
+                .catch(() => [])
+                .then(data => {
+                    if (finished)
+                        return
+                    results[index] = data
+                    settled[index] = true
+                    if (--pending === 0)
+                        finish()
+                })
+        })
+    })
 }
 
 class ForexPriceProvider {
@@ -156,14 +212,9 @@ class ForexPriceProvider {
 
         const {sources, timeout} = {...defaultFetchOptions, ...options}
 
-        const fetchPromises = []
         const providers = getSupportedProviders(sources)
         const normalizedTradesTimestamp = timestamp + (period * 60 * (count - 1))
-        for (const provider of providers) {
-            const providerTradesDataPromise = fetchTradesData(provider, normalizedTradesTimestamp, timeout, {assets, period})
-            fetchPromises.push(providerTradesDataPromise)
-        }
-        const providersResult = await Promise.all(fetchPromises)
+        const providersResult = await collectTradesData(providers, normalizedTradesTimestamp, timeout, {assets, period}, wholeCallLimit)
         const tradesData = Array.from({length: count}, () => Array.from({length: assets.length}, () => []))
         for (let assetIndex = 0; assetIndex < assets.length; assetIndex++) {
             const asset = assets[assetIndex]
@@ -189,5 +240,6 @@ class ForexPriceProvider {
 }
 
 ForexPriceProvider.fetchTradesData = fetchTradesData //exposed for tests
+ForexPriceProvider.collectTradesData = collectTradesData //exposed for tests
 
 module.exports = ForexPriceProvider

@@ -19,6 +19,9 @@ const deterministicCodes = new Set([
     'ERR_TLS_CERT_ALTNAME_INVALID'
 ])
 
+//no status and one of these codes: the request ran into its deadline (or the OS timeout) without an answer
+const timeoutCodes = new Set(['ERR_CANCELED', 'ECONNABORTED', 'ETIMEDOUT'])
+
 /**
  * A failed upstream request, stripped of everything that could leak credentials: no url, no headers, no raw axios error.
  */
@@ -41,6 +44,14 @@ class RequestError extends Error {
         this.status = status ?? null
         this.code = code ?? null
         this.retryable = RequestError.isRetryable(this.status, this.code)
+    }
+
+    /**
+     * True when the request got no answer within its deadline: no status and a code that a deadline or an OS timeout leaves.
+     * @returns {boolean}
+     */
+    get timedOut() {
+        return this.status === null && timeoutCodes.has(this.code)
     }
 
     /**
