@@ -38,6 +38,8 @@ function getRotatedIndex(index, length) {
 const cache = new Map()
 const timeoutHandles = new Map()
 const disposedProviders = new Set()
+//the load of each cached provider that is running now
+const runningLoads = new Map()
 
 //a fixing older than this, relative to the requested tick, is withheld so a frozen upstream shows as "no data"
 const defaultMaxAge = 5 * 24 * 60 * 60 * 1000
@@ -82,9 +84,29 @@ function tryGetCachedData(providerName, timestamp, maxAge) {
     }, {})
 }
 /**
- * delay in milliseconds for syncing price data
+ * when a cached table is loaded, in milliseconds after its period begins, unless the provider has a delay of its own
  */
 const syncDelay = 5 * 1000
+//a timer can fire a little before its time by the clock; such a load still belongs to the period it was set for
+const timerTolerance = 1000
+//the longest time an answer waits for a running load, in milliseconds; after it the table held before is used
+const loadWaitLimit = 10 * 1000
+
+/**
+ * @param {Promise<any>} promise - promise to wait for
+ * @param {number} limitMs - the longest time to wait
+ * @returns {Promise<void>} resolves when the promise has settled or the limit has passed
+ */
+function settleWithin(promise, limitMs) {
+    return new Promise(resolve => {
+        const timer = setTimeout(resolve, limitMs)
+        const done = () => {
+            clearTimeout(timer)
+            resolve()
+        }
+        promise.then(done, done)
+    })
+}
 
 /**
  * Run a worker function periodically to load price data and cache it.
@@ -93,20 +115,22 @@ const syncDelay = 5 * 1000
  * @param {string} api - API key for the provider
  * @param {string} secret - Secret key for the provider
  * @param {number} [interval] - Timeout in milliseconds for the worker function. Defaults to 1 hour.
+ * @param {number} [delay] - when the table is loaded, in milliseconds after each interval begins
  * @returns {Promise<void>}
  */
-async function runWorker(providerName, workerFn, api, secret, interval = 60 * 60 * 1000) {
+async function runWorker(providerName, workerFn, api, secret, interval = 60 * 60 * 1000, delay = syncDelay) {
     if (disposedProviders.has(providerName))
         return
     let timeout
     try {
 
-        const normalizedTs = normalizeTimestamp(Date.now(), interval)
+        //the last interval whose load was due
+        const normalizedTs = normalizeTimestamp(Date.now() - delay + timerTolerance, interval)
         const cachedData = cache.get(providerName)
         console.debug({msg: 'Running cache worker', provider: providerName, cachedTimestamp: cachedData?.timestamp, normalizedTs})
         if (cachedData && cachedData.timestamp === normalizedTs) {
             //assign timeout before returning; otherwise the finally below schedules at 0ms and busy-loops
-            timeout = Math.max(normalizedTs + interval + syncDelay - Date.now(), 1000)
+            timeout = Math.max(normalizedTs + interval + delay - Date.now(), 1000)
             return //data already cached for this timestamp
         }
         const {prices, fixingDate} = await workerFn(api, secret)
@@ -115,18 +139,33 @@ async function runWorker(providerName, workerFn, api, secret, interval = 60 * 60
         console.debug({msg: 'Cache worker completed', provider: providerName, fixingDate: new Date(fixingDate).toISOString()})
         //add to cache
         setCacheData(providerName, prices, normalizedTs, fixingDate)
-        timeout = Math.max(normalizedTs + interval + syncDelay - Date.now(), 1000)
+        timeout = Math.max(normalizedTs + interval + delay - Date.now(), 1000)
     } catch (err) {
         console.error({msg: 'Error getting trade data', provider: providerName, error: err.message})
         timeout = 60 * 1000 //retry in 1 minute
     } finally {
         if (!disposedProviders.has(providerName)) {
             const handle = setTimeout(() => {
-                runWorker(providerName, workerFn, api, secret, interval)
+                startLoad(providerName, workerFn, api, secret, interval, delay)
             }, timeout)
             timeoutHandles.set(providerName, handle)
         }
     }
+}
+
+/**
+ * Run the cache worker once and keep its promise while it runs, so an answer can wait for the table being loaded.
+ * @param {string} providerName - Name of the provider
+ * @param {...any} args - the other arguments of `runWorker`
+ * @returns {Promise<void>}
+ */
+function startLoad(providerName, ...args) {
+    const load = runWorker(providerName, ...args).finally(() => {
+        if (runningLoads.get(providerName) === load)
+            runningLoads.delete(providerName)
+    })
+    runningLoads.set(providerName, load)
+    return load
 }
 
 /**
@@ -184,7 +223,7 @@ class PriceProviderBase {
      * @param {string} name - Name of the provider
      * @param {string} apiKey - API key for the provider
      * @param {string} secret - Secret key for the provider
-     * @param {{loadPriceDataFn: Function, interval: number, maxAge: number}} [cacheWorkerOptions] - cache worker: loader resolving to {prices, fixingDate}, refresh interval, maximum fixing age
+     * @param {{loadPriceDataFn: Function, interval: number, delay: number, maxAge: number}} [cacheWorkerOptions] - cache worker: loader resolving to {prices, fixingDate}, refresh interval, time of the load after each interval begins, maximum fixing age
      */
     constructor(name, apiKey, secret, cacheWorkerOptions) {
         if (this.constructor === PriceProviderBase)
@@ -202,8 +241,8 @@ class PriceProviderBase {
             //initialize cache
             setCacheData(this.name, {}, 0, 0)
             //run worker to load price data; the promise settles after the first attempt
-            const {loadPriceDataFn, interval} = cacheWorkerOptions
-            this.cacheLoaded = runWorker(this.name, loadPriceDataFn, this.apiKey, this.secret, interval)
+            const {loadPriceDataFn, interval, delay} = cacheWorkerOptions
+            this.cacheLoaded = startLoad(this.name, loadPriceDataFn, this.apiKey, this.secret, interval, delay)
         }
     }
 
@@ -351,7 +390,8 @@ class PriceProviderBase {
     secret
 
     /**
-     *
+     * A provider with a cached table answers from it. While that table is being loaded the answer waits for the load, up to
+     * `loadWaitLimit`.
      * @param {number} timestamp - timestamp in seconds
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
      * @param {{assets: string[], period: number}} [options] - the requested assets and the slot length in minutes;
@@ -361,10 +401,11 @@ class PriceProviderBase {
     getTradesData(timestamp, timeout = 3000, options = undefined) {
         if (!Number.isFinite(timestamp) || timestamp <= 0)
             throw new Error('Invalid timestamp')
-        const priceData = tryGetCachedData(this.name, timestamp, this.__maxAge)
-        if (priceData)
-            return Promise.resolve(priceData)
-        return this.__getTradeData(timestamp, timeout, options)
+        const read = () => tryGetCachedData(this.name, timestamp, this.__maxAge) ?? this.__getTradeData(timestamp, timeout, options)
+        const load = runningLoads.get(this.name)
+        if (load)
+            return settleWithin(load, loadWaitLimit).then(read)
+        return Promise.resolve(read())
     }
 
     /**
