@@ -32,7 +32,12 @@ const baseApiUrl = 'https://v6.exchangerate-api.com/v6/'
 
 class ExchangerateApiProvider extends PriceProviderBase {
     constructor(apiKey, secret) {
-        super(EXCHANGERATE_NAME, apiKey, secret, {loadPriceDataFn: loadData, interval: 60 * 5 * 1000, maxAge: 26 * 60 * 60 * 1000})
+        super(EXCHANGERATE_NAME, apiKey, secret, {
+            loadPriceDataFn: loadData,
+            interval: 60 * 5 * 1000,
+            delay: 10 * 1000, //a new table can be read a few seconds after the five minutes begin
+            maxAge: 26 * 60 * 60 * 1000
+        })
     }
 }
 
